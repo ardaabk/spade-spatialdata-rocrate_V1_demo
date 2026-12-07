@@ -1,0 +1,211 @@
+#!/usr/bin/env python3
+"""10x Visium V1_Human_Lymph_Node veri setini indirir ve SpatialData (.zarr) formatina cevirir.
+
+Kullanim (proje kokunden):
+    python scripts/datadowland
+    python scripts/datadowland --overwrite
+    python scripts/datadowland --download-only
+"""
+
+from __future__ import annotations
+
+import argparse
+import shutil
+import subprocess
+import sys
+import tarfile
+import time
+import urllib.error
+import urllib.request
+from pathlib import Path
+
+BASE_URL = "https://cf.10xgenomics.com/samples/spatial-exp/1.1.0/V1_Human_Lymph_Node"
+DATASET_ID = "V1_Human_Lymph_Node"
+COUNTS_FILE = f"{DATASET_ID}_filtered_feature_bc_matrix.h5"
+SPATIAL_TAR = f"{DATASET_ID}_spatial.tar.gz"
+
+FILES = {
+    COUNTS_FILE: f"{BASE_URL}/{COUNTS_FILE}",
+    SPATIAL_TAR: f"{BASE_URL}/{SPATIAL_TAR}",
+}
+
+# CloudFront, varsayilan "Python-urllib/3.x" User-Agent'ini 403 ile reddedebiliyor.
+USER_AGENT = (
+    "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 "
+    "(KHTML, like Gecko) Chrome/120.0 Safari/537.36"
+)
+HDF5_MAGIC = b"\x89HDF\r\n\x1a\n"
+
+
+# --------------------------------------------------------------------------- #
+# Indirme
+# --------------------------------------------------------------------------- #
+def _download_with_urllib(url: str, tmp: Path) -> None:
+    req = urllib.request.Request(url, headers={"User-Agent": USER_AGENT})
+    with urllib.request.urlopen(req, timeout=120) as resp, open(tmp, "wb") as out:
+        shutil.copyfileobj(resp, out, length=1024 * 1024)
+
+
+def _download_with_curl(url: str, tmp: Path) -> None:
+    if shutil.which("curl") is None:
+        raise RuntimeError("curl bulunamadi")
+    # -f: HTTP hatasinda hata sayfasini dosya diye kaydetme, -L: yonlendirmeleri takip et
+    subprocess.run(["curl", "-fL", "-A", USER_AGENT, "-o", str(tmp), url], check=True)
+
+
+def validate_file(path: Path) -> bool:
+    """Indirilen dosyanin bozuk/hata sayfasi olmadigini hizlica kontrol eder."""
+    if not path.exists() or path.stat().st_size == 0:
+        return False
+    if path.suffix == ".h5":
+        with open(path, "rb") as f:
+            return f.read(8) == HDF5_MAGIC
+    if path.name.endswith(".tar.gz"):
+        return tarfile.is_tarfile(path)
+    return True
+
+
+def download_file(url: str, dest: Path, retries: int = 3) -> None:
+    dest.parent.mkdir(parents=True, exist_ok=True)
+
+    if validate_file(dest):
+        print(f"[SKIP] Already exists: {dest}")
+        return
+    if dest.exists():
+        print(f"[WARN] Existing file looks corrupt, re-downloading: {dest}")
+        dest.unlink()
+
+    tmp = dest.with_name(dest.name + ".part")
+    print(f"[DOWNLOAD] {url} -> {dest}")
+
+    done = False
+    for attempt in range(1, retries + 1):
+        try:
+            _download_with_urllib(url, tmp)
+            done = True
+            break
+        except (urllib.error.URLError, TimeoutError, ConnectionError) as exc:
+            print(f"[WARN] urllib attempt {attempt}/{retries} failed: {exc}")
+            if attempt < retries:
+                time.sleep(2 * attempt)
+
+    if not done:
+        print("[INFO] Falling back to curl...")
+        try:
+            _download_with_curl(url, tmp)
+            done = True
+        except (RuntimeError, subprocess.CalledProcessError) as exc:
+            if tmp.exists():
+                tmp.unlink()
+            sys.exit(
+                f"[ERROR] Could not download {url}\n"
+                f"        Last error: {exc}\n"
+                f"        Download the file manually and place it at: {dest}"
+            )
+
+    tmp.rename(dest)
+    if not validate_file(dest):
+        dest.unlink()
+        sys.exit(f"[ERROR] Downloaded file failed validation and was removed: {dest}")
+
+
+# --------------------------------------------------------------------------- #
+# Arsivden cikarma
+# --------------------------------------------------------------------------- #
+def extract_spatial(tar_path: Path, raw_dir: Path) -> None:
+    spatial_dir = raw_dir / "spatial"
+    if spatial_dir.exists() and any(spatial_dir.iterdir()):
+        print(f"[SKIP] Already extracted: {spatial_dir}")
+        return
+
+    print(f"[EXTRACT] {tar_path} -> {raw_dir}")
+    with tarfile.open(tar_path, "r:gz") as tar:
+        try:
+            # Python >= 3.11.4: guvenli cikarma filtresi
+            tar.extractall(path=raw_dir, filter="data")
+        except TypeError:
+            # Eski Python surumlerinde `filter` parametresi yok
+            tar.extractall(path=raw_dir)
+
+    if not spatial_dir.exists():
+        sys.exit(f"[ERROR] Expected folder not found after extraction: {spatial_dir}")
+
+
+# --------------------------------------------------------------------------- #
+# SpatialData'ya cevirme
+# --------------------------------------------------------------------------- #
+def convert_to_spatialdata(raw_dir: Path, zarr_path: Path, overwrite: bool) -> None:
+    import spatialdata_io  # yavas import: sadece cevirme asamasinda yukle
+
+    print("[CONVERT] Reading 10x Visium dataset into SpatialData...")
+    try:
+        sdata = spatialdata_io.visium(
+            path=raw_dir,
+            dataset_id=DATASET_ID,
+            counts_file=COUNTS_FILE,
+        )
+    except Exception as exc:
+        print(f"[ERROR] spatialdata_io.visium failed: {type(exc).__name__}: {exc}")
+        print("        Ipucu: `pip show spatialdata-io` ciktisini ve traceback'i paylas.")
+        raise
+
+    if zarr_path.exists() and overwrite:
+        print(f"[CLEAN] Removing existing store: {zarr_path}")
+        shutil.rmtree(zarr_path)
+
+    print(f"[WRITE] Saving SpatialData Zarr store to {zarr_path}...")
+    sdata.write(zarr_path)
+    print(f"[DONE] Ready: {zarr_path}")
+
+
+# --------------------------------------------------------------------------- #
+# Ana akis
+# --------------------------------------------------------------------------- #
+def prepare_visium_data(
+    raw_dir: Path,
+    zarr_path: Path,
+    overwrite: bool = False,
+    download_only: bool = False,
+) -> None:
+    raw_dir.mkdir(parents=True, exist_ok=True)
+    zarr_path.parent.mkdir(parents=True, exist_ok=True)
+
+    if zarr_path.exists() and not overwrite and not download_only:
+        print(f"[SKIP] SpatialData store already exists: {zarr_path}")
+        return
+
+    for filename, url in FILES.items():
+        download_file(url, raw_dir / filename)
+
+    extract_spatial(raw_dir / SPATIAL_TAR, raw_dir)
+
+    if download_only:
+        print("[DONE] Download/extract finished (--download-only).")
+        return
+
+    convert_to_spatialdata(raw_dir, zarr_path, overwrite)
+
+
+def main() -> None:
+    parser = argparse.ArgumentParser(description="Prepare demo Visium SpatialData Zarr.")
+    parser.add_argument("--raw-dir", type=Path, default=Path("data/raw/V1_Human_Lymph_Node"))
+    parser.add_argument("--out-zarr", type=Path, default=Path("data/human_lymph_node.zarr"))
+    parser.add_argument("--overwrite", action="store_true", help="Overwrite existing Zarr store.")
+    parser.add_argument(
+        "--download-only",
+        action="store_true",
+        help="Only download and extract the raw files; skip the SpatialData conversion.",
+    )
+    args = parser.parse_args()
+
+    prepare_visium_data(
+        args.raw_dir,
+        args.out_zarr,
+        overwrite=args.overwrite,
+        download_only=args.download_only,
+    )
+
+
+if __name__ == "__main__":
+    main()
+

@@ -1,0 +1,389 @@
+import argparse
+import csv
+import datetime
+import json
+import os
+import zipfile
+from pathlib import Path
+from typing import Any
+
+import spatialdata as sd
+import yaml
+
+PROFILE_URI = "https://w3id.org/spacehack/spatial-imaging-profile/0.1-draft"
+
+# YAML anahtarlarını WP1 IO-FAST 0.1-draft özellik adlarına eşler.
+# Eşlemede bulunmayan geçerli alanlar doğrudan iofast:<anahtar> olarak aktarılır.
+FIELD_MAP = {
+    "donor": {
+        "organism": "organism_name",
+    },
+    "sample": {
+        "fixation_method": "sample_fixation_method",
+        "extraction_method": "method_of_extraction",
+    },
+    "specimen": {
+        "section_thickness_um": "section_thickness",
+    },
+    "assay": {
+        "technology": "technology_used",
+        "instrument_software": "intrument_software",  # WP1 0.1-draft taslağındaki anahtar adı
+        "x_pixel_size_um": "x_pixel_size",
+        "y_pixel_size_um": "y_pixel_size",
+        "z_step_um": "z_step",
+        "exposure_time_ms": "exposure_time",
+    },
+}
+
+# Sayısal kısayol alanları için otomatik QuantitativeValue birimleri
+AUTO_UNIT_MAP = {
+    "section_thickness_um": "um",
+    "numerical_aperture": "dimensionless",
+    "x_pixel_size_um": "um",
+    "y_pixel_size_um": "um",
+    "z_step_um": "um",
+    "exposure_time_ms": "ms",
+}
+
+
+def _normalize_scalar(value: Any) -> Any:
+    if isinstance(value, (datetime.date, datetime.datetime)):
+        return value.isoformat()
+    return value
+
+
+def _is_empty(value: Any) -> bool:
+    return value is None or value == "" or value == [] or value == {}
+
+
+def _extract_image_info(img: Any) -> dict:
+    """DataArray veya çok ölçekli DataTree görüntüsünden boyut bilgisini güvenli okur."""
+    if hasattr(img, "sizes"):
+        return {str(k): int(v) for k, v in img.sizes.items()}
+    if hasattr(img, "keys") and "scale0" in img:
+        scale0 = img["scale0"]
+        if hasattr(scale0, "data_vars") and len(scale0.data_vars) > 0:
+            first_var = next(iter(scale0.data_vars.values()))
+            return {str(k): int(v) for k, v in first_var.sizes.items()}
+    return {}
+
+
+def inspect_spatialdata(zarr_path: Path) -> dict:
+    """SpatialData .zarr katmanlarını ve temel istatistikleri çıkarır."""
+    sdata = sd.read_zarr(str(zarr_path))
+    summary = {
+        "images": {},
+        "labels": list(sdata.labels.keys()),
+        "points": list(sdata.points.keys()),
+        "shapes": {},
+        "tables": {},
+    }
+    for name, img in sdata.images.items():
+        summary["images"][name] = _extract_image_info(img)
+    for name, gdf in sdata.shapes.items():
+        summary["shapes"][name] = {"n_elements": int(len(gdf))}
+    for name, table in sdata.tables.items():
+        summary["tables"][name] = {
+            "n_obs": int(table.n_obs),
+            "n_vars": int(table.n_vars),
+        }
+    return summary
+
+
+def create_uncompressed_zarr_zip(zarr_dir: Path, output_zip: Path) -> None:
+    """Aim 4 kuralı: .zarr klasörünü sıkıştırmasız ve kök klasörü koruyarak arşivler."""
+    root_name = zarr_dir.name
+    with zipfile.ZipFile(output_zip, mode="w", compression=zipfile.ZIP_STORED) as zf:
+        for foldername, _, filenames in os.walk(zarr_dir):
+            folder_path = Path(foldername)
+            rel_folder = Path(root_name) / folder_path.relative_to(zarr_dir)
+            if not filenames:
+                zf.write(folder_path, arcname=str(rel_folder) + "/")
+            for filename in sorted(filenames):
+                file_path = folder_path / filename
+                arcname = rel_folder / filename
+                zf.write(file_path, arcname=str(arcname))
+
+
+def _label_of(value: Any, fallback: str = "unknown") -> str:
+    if isinstance(value, dict):
+        return str(value.get("label") or value.get("name") or fallback)
+    return str(value) if not _is_empty(value) else fallback
+
+
+def build_iofast_jsonld(
+    meta: dict, zarr_summary: dict, zip_filename: str, filelist_filename: str
+) -> dict:
+    """RO-Crate 1.3 flattened-compacted ve IO-FAST 0.1-draft uyumlu JSON-LD üretir."""
+    donor_id = f"donor/{meta['donor']['id']}"
+    sample_id = f"sample/{meta['sample']['id']}"
+    specimen_id = f"specimen/{meta['specimen']['id']}"
+    assay_id = f"assay/{meta['assay']['id']}"
+
+    graph: list[dict] = []
+    seen_ids: set[str] = set()
+
+    def add_entity(entity: dict) -> None:
+        eid = entity["@id"]
+        if eid not in seen_ids:
+            seen_ids.add(eid)
+            graph.append(entity)
+
+    def register_defined_term(term: dict) -> dict:
+        iri = term["iri"]
+        label = str(term.get("label", iri))
+        node = {
+            "@id": iri,
+            "@type": "DefinedTerm",
+            "name": label,
+            "rdfs:label": label,
+        }
+        if term.get("source"):
+            node["iofast:valueFrom"] = str(term["source"])
+        add_entity(node)
+        return {"@id": iri}
+
+    def register_quantitative_value(qv_id: str, val: Any, unit: str) -> dict:
+        add_entity(
+            {
+                "@id": qv_id,
+                "@type": "QuantitativeValue",
+                "value": val,
+                "unitText": str(unit),
+            }
+        )
+        return {"@id": qv_id}
+
+    def populate_iofast_fields(section_name: str, section_data: dict, target_node: dict) -> None:
+        section_map = FIELD_MAP.get(section_name, {})
+        for key, raw_val in section_data.items():
+            if key == "id" or _is_empty(raw_val):
+                continue
+
+            prop_suffix = section_map.get(key, key)
+            prop_name = f"iofast:{prop_suffix}"
+
+            # 1) Ontoloji terimi: {iri, label, source}
+            if isinstance(raw_val, dict) and "iri" in raw_val:
+                target_node[prop_name] = register_defined_term(raw_val)
+
+            # 2) Açık nicel değer: {value, unit}
+            elif isinstance(raw_val, dict) and "value" in raw_val and "unit" in raw_val:
+                qv_id = f"#{section_name}-{prop_suffix.replace('_', '-')}"
+                target_node[prop_name] = register_quantitative_value(
+                    qv_id, raw_val["value"], raw_val["unit"]
+                )
+
+            # 3) Kısayol sayısal alan (ör. section_thickness_um, numerical_aperture)
+            elif key in AUTO_UNIT_MAP and isinstance(raw_val, (int, float)):
+                qv_id = f"#{section_name}-{prop_suffix.replace('_', '-')}"
+                target_node[prop_name] = register_quantitative_value(
+                    qv_id, raw_val, AUTO_UNIT_MAP[key]
+                )
+
+            # 4) Liste: ontoloji listesi veya skaler liste
+            elif isinstance(raw_val, list):
+                cleaned = [item for item in raw_val if not _is_empty(item)]
+                if not cleaned:
+                    continue
+                if all(isinstance(item, dict) and "iri" in item for item in cleaned):
+                    target_node[prop_name] = [register_defined_term(item) for item in cleaned]
+                elif all(not isinstance(item, dict) for item in cleaned):
+                    target_node[prop_name] = [_normalize_scalar(item) for item in cleaned]
+                else:
+                    raise ValueError(
+                        f"'{section_name}.{key}' listesinde desteklenmeyen iç içe sözlük bulundu."
+                    )
+
+            # 5) Tanımsız iç içe sözlükleri engelle (RO-Crate 1.3 düzleştirme kuralı)
+            elif isinstance(raw_val, dict):
+                raise ValueError(
+                    f"'{section_name}.{key}' sözlüğü ontoloji ('iri') veya nicel değer "
+                    f"('value'+'unit') biçiminde olmalıdır."
+                )
+
+            # 6) Skaler değerler
+            else:
+                target_node[prop_name] = _normalize_scalar(raw_val)
+
+    zarr_desc = (
+        f"SpatialData archive containing images={zarr_summary['images']}, "
+        f"shapes={zarr_summary['shapes']}, labels={zarr_summary['labels']}, "
+        f"points={zarr_summary['points']}, tables={zarr_summary['tables']}"
+    )
+
+    study = meta["study"]
+    license_uri = study["license"]
+
+    root_node = {
+        "@id": "./",
+        "@type": "Dataset",
+        "name": study["name"],
+        "description": study["description"],
+        "conformsTo": {"@id": PROFILE_URI},
+        "datePublished": str(_normalize_scalar(study["datePublished"])),
+        "license": {"@id": license_uri},
+        "iofast:describedByProfile": {"@id": PROFILE_URI},
+        "hasPart": [
+            {"@id": donor_id},
+            {"@id": sample_id},
+            {"@id": specimen_id},
+            {"@id": assay_id},
+            {"@id": zip_filename},
+            {"@id": filelist_filename},
+        ],
+    }
+    if study.get("url"):
+        root_node["url"] = str(study["url"])
+    if study.get("keywords"):
+        root_node["keywords"] = study["keywords"]
+
+    add_entity(root_node)
+    add_entity(
+        {
+            "@id": "ro-crate-metadata.json",
+            "@type": "CreativeWork",
+            "conformsTo": {"@id": "https://w3id.org/ro/crate/1.3"},
+            "about": {"@id": "./"},
+            "iofast:profile": {"@id": PROFILE_URI},
+        }
+    )
+    add_entity(
+        {
+            "@id": PROFILE_URI,
+            "@type": ["CreativeWork", "Profile"],
+            "name": "IO-FAST Spatial Imaging Profile 0.1-draft",
+        }
+    )
+    add_entity(
+        {
+            "@id": license_uri,
+            "@type": "CreativeWork",
+            "name": study.get("license_name", license_uri),
+        }
+    )
+
+    # 1. Donor
+    donor_node = {
+        "@id": donor_id,
+        "@type": "iofast:Donor",
+        "identifier": meta["donor"]["id"],
+        "iofast:donor_id": meta["donor"]["id"],
+        "iofast:hasSample": [{"@id": sample_id}],
+    }
+    add_entity(donor_node)
+    populate_iofast_fields("donor", meta["donor"], donor_node)
+
+    # 2. Sample
+    sample_node = {
+        "@id": sample_id,
+        "@type": "iofast:Sample",
+        "identifier": meta["sample"]["id"],
+        "iofast:sample_id": meta["sample"]["id"],
+        "iofast:hasSpecimen": [{"@id": specimen_id}],
+    }
+    add_entity(sample_node)
+    populate_iofast_fields("sample", meta["sample"], sample_node)
+
+    # 3. Specimen
+    specimen_node = {
+        "@id": specimen_id,
+        "@type": "iofast:Specimen",
+        "identifier": meta["specimen"]["id"],
+        "iofast:includedInAssay": [{"@id": assay_id}],
+    }
+    add_entity(specimen_node)
+    populate_iofast_fields("specimen", meta["specimen"], specimen_node)
+
+    # 4. Experimental (Assay)
+    assay_node = {
+        "@id": assay_id,
+        "@type": "iofast:Experimental",
+        "identifier": meta["assay"]["id"],
+    }
+    add_entity(assay_node)
+    populate_iofast_fields("assay", meta["assay"], assay_node)
+
+    # Veri dosyaları
+    add_entity(
+        {
+            "@id": zip_filename,
+            "@type": "File",
+            "name": "Uncompressed SpatialData Zarr archive",
+            "description": zarr_desc,
+            "encodingFormat": "application/zip",
+        }
+    )
+    add_entity(
+        {
+            "@id": filelist_filename,
+            "@type": "File",
+            "name": "BIA File List Manifest",
+            "encodingFormat": "text/tab-separated-values",
+        }
+    )
+
+    return {
+        "@context": [
+            "https://w3id.org/ro/crate/1.3/context",
+            {
+                "iofast": "https://w3id.org/IOFAST/",
+                "rdfs": "http://www.w3.org/2000/01/rdf-schema#",
+            },
+        ],
+        "@graph": graph,
+    }
+
+
+def write_file_list(crate_dir: Path, zip_filename: str, meta: dict) -> Path:
+    """BIA gönderimi için file_list.tsv manifestosunu oluşturur."""
+    tsv_path = crate_dir / "file_list.tsv"
+    zip_size = (crate_dir / zip_filename).stat().st_size
+    with open(tsv_path, "w", newline="", encoding="utf-8") as f:
+        writer = csv.writer(f, delimiter="\t")
+        writer.writerow(["filePath", "type", "size_bytes", "organism", "organ", "technology"])
+        writer.writerow(
+            [
+                zip_filename,
+                "SpatialData_Zarr_Archive",
+                zip_size,
+                _label_of(meta.get("donor", {}).get("organism")),
+                _label_of(meta.get("sample", {}).get("organ")),
+                _label_of(meta.get("assay", {}).get("technology")),
+            ]
+        )
+    return tsv_path
+
+
+def main() -> None:
+    parser = argparse.ArgumentParser(
+        description="Package SpatialData .zarr into an IO-FAST RO-Crate 1.3"
+    )
+    parser.add_argument("--zarr", required=True, type=Path, help="Input .zarr directory path")
+    parser.add_argument("--meta", required=True, type=Path, help="Input metadata.yaml path")
+    parser.add_argument("--out", required=True, type=Path, help="Output RO-Crate directory")
+    parser.add_argument(
+        "--zip-name", default="sample.zarr.zip", help="Output uncompressed Zarr zip filename"
+    )
+    args = parser.parse_args()
+
+    args.out.mkdir(parents=True, exist_ok=True)
+    with open(args.meta, "r", encoding="utf-8") as f:
+        meta = yaml.safe_load(f)
+
+    zarr_summary = inspect_spatialdata(args.zarr)
+    filelist_filename = "file_list.tsv"
+
+    create_uncompressed_zarr_zip(args.zarr, args.out / args.zip_name)
+    write_file_list(args.out, args.zip_name, meta)
+
+    crate_json = build_iofast_jsonld(meta, zarr_summary, args.zip_name, filelist_filename)
+    with open(args.out / "ro-crate-metadata.json", "w", encoding="utf-8") as f:
+        json.dump(crate_json, f, indent=2, ensure_ascii=False)
+
+    print(f"[OK] RO-Crate created at: {args.out}")
+    print(f"[OK] SpatialData layers: {zarr_summary}")
+
+
+if __name__ == "__main__":
+    main()

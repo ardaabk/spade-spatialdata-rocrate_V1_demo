@@ -1,0 +1,5 @@
+spatialdata
+spatialdata-io
+scanpy
+pyyaml
+roc-validator

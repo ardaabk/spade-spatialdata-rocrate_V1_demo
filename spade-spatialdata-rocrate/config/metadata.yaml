@@ -1,0 +1,59 @@
+study:
+  name: "10x Visium Human Lymph Node Spatial Transcriptomics Crate"
+  description: "SpatialData RO-Crate package compliant with IO-FAST 0.1-draft profile for 10x Genomics V1 Human Lymph Node dataset."
+  datePublished: "2026-12-07"
+  license: "https://creativecommons.org/licenses/by/4.0/"
+  license_name: "Creative Commons Attribution 4.0 International"
+  url: "https://www.10xgenomics.com/datasets/human-lymph-node-1-standard-1-1-0"
+  keywords:
+    - "spatial transcriptomics"
+    - "10x Visium"
+    - "human lymph node"
+    - "RO-Crate"
+
+donor:
+  id: "DONOR1"
+  organism:
+    iri: "http://purl.obolibrary.org/obo/NCBITaxon_9606"
+    label: "Homo sapiens"
+    source: "NCBITaxon"
+  sex: "unknown"
+
+sample:
+  id: "SAMPLE11"
+  organ:
+    iri: "http://purl.obolibrary.org/obo/UBERON_0000029"
+    label: "lymph node"
+    source: "UBERON"
+  fixation_method: "fresh frozen"
+  embedding_method: "OCT embedded"
+  tissue_source: "BioIVT Asterand"
+
+specimen:
+  id: "SPECIMEN1"
+  section_id: "A1"
+  slide_id: "V19L01-033"
+  section_thickness_um: 10
+  permeabilization_protocol: "Visium Spatial Protocols - Tissue Preparation Guide (CG000240)"
+  staining_method: "H&E"
+
+assay:
+  id: "EXP-0001"
+  technology:
+    iri: "http://www.ebi.ac.uk/efo/EFO_0022857"
+    label: "Visium Spatial Gene Expression V1"
+    source: "EFO"
+  imaging_method:
+    iri: "http://purl.obolibrary.org/obo/FBbi_00000243"
+    label: "bright-field microscopy"
+    source: "FBbi"
+  run_date: "2020-06-23"
+  chemistry_version: "Visium v1"
+  base_gene_panel: "Whole Transcriptome (poly-A capture)"
+  imaging_instrument: "Nikon Ti2-E"
+  sequencing_instrument: "Illumina NovaSeq 6000"
+  instrument_software: "Space Ranger 1.1.0"
+  objective_magnification: "10X"
+  numerical_aperture: 0.45
+  exposure_time_ms: 2
+  camera_gain: "4.5X"
