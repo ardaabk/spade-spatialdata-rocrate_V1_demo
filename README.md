@@ -1,1 +1,2 @@
 # spade-spatialdata-rocrate_V1_demo
+The demo YAML follows the SPADE schema (Donor/Sample/Specimen/Experimental) and IO-FAST best practices. Values were taken from the public 10x Genomics dataset page where available; fields not reported there (e.g. year_of_extraction, anatomical_region) are marked not_provided, technology-irrelevant fields are not_applicable, and IDs (DONOR1, SAMPLE11, …) are demo placeholders.
